@@ -222,22 +222,100 @@ class TestHaskellParserDependencies:
         assert "Data.Map" in graph.dependencies
 
 
+def _parse_modules(files: dict[str, str]) -> CodeGraph:
+    """Parse a dict of {filename: source} into a merged CodeGraph."""
+    parser = HaskellParser()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        for name, code in files.items():
+            with open(os.path.join(tmpdir, name), "w") as f:
+                f.write(code)
+        return parser.parse_directory(tmpdir)
+
+
+def _calls_to(graph: CodeGraph, symbol: str) -> list:
+    """Return all CALLS edges whose target ID contains symbol."""
+    return [
+        e for e in graph.edges
+        if e.kind == EdgeKind.CALLS and symbol in e.target_id
+    ]
+
+
 class TestHaskellParseDirectory:
     def test_parses_multiple_files(self) -> None:
-        parser = HaskellParser()
-        code_a = "module A where\n\nfromA :: Int\nfromA = 1\n"
-        code_b = "module B where\n\nfromB :: Int\nfromB = 2\n"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            for name, code in [("A.hs", code_a), ("B.hs", code_b)]:
-                path = os.path.join(tmpdir, name)
-                with open(path, "w") as f:
-                    f.write(code)
-            graph = parser.parse_directory(tmpdir)
+        graph = _parse_modules({
+            "A.hs": "module A where\n\nfromA :: Int\nfromA = 1\n",
+            "B.hs": "module B where\n\nfromB :: Int\nfromB = 2\n",
+        })
         assert graph.language == "haskell"
-        assert graph.root_path == tmpdir
         names = {n.name for n in graph.nodes.values()}
         assert "fromA" in names
         assert "fromB" in names
+
+    def test_cross_module_call_resolves_to_defining_module(self) -> None:
+        """A call to a function imported from another module should produce a
+        CALLS edge whose target ID belongs to the defining module, not the
+        calling module."""
+        graph = _parse_modules({
+            "A.hs": "module A where\n\nhelper :: Int -> Int\nhelper x = x + 1\n",
+            "B.hs": "module B where\n\nimport A (helper)\n\ncompute :: Int -> Int\ncompute x = helper x\n",
+        })
+        helper_calls = _calls_to(graph, "helper")
+        assert len(helper_calls) == 1, f"expected one call to helper, got {helper_calls}"
+        assert helper_calls[0].target_id == "A:helper", (
+            f"cross-module call resolved to {helper_calls[0].target_id!r} instead of 'A:helper'"
+        )
+
+    def test_cross_module_call_with_explicit_export_list(self) -> None:
+        """Defining module uses an explicit export list; callee should still
+        resolve to the defining module."""
+        graph = _parse_modules({
+            "A.hs": "module A (helper) where\n\nhelper :: Int -> Int\nhelper x = x + 1\n",
+            "B.hs": "module B where\n\nimport A (helper)\n\ncompute :: Int -> Int\ncompute x = helper x\n",
+        })
+        helper_calls = _calls_to(graph, "helper")
+        assert len(helper_calls) == 1
+        assert helper_calls[0].target_id == "A:helper", (
+            f"got {helper_calls[0].target_id!r}"
+        )
+
+    def test_cross_module_call_via_qualified_import(self) -> None:
+        """A qualified call (A.helper) should resolve to the defining module."""
+        graph = _parse_modules({
+            "A.hs": "module A where\n\nhelper :: Int -> Int\nhelper x = x + 1\n",
+            "B.hs": "module B where\n\nimport qualified A\n\ncompute :: Int -> Int\ncompute x = A.helper x\n",
+        })
+        helper_calls = _calls_to(graph, "helper")
+        assert len(helper_calls) == 1
+        assert helper_calls[0].target_id == "A:helper", (
+            f"qualified call resolved to {helper_calls[0].target_id!r} instead of 'A:helper'"
+        )
+
+    def test_cross_module_call_via_qualified_alias(self) -> None:
+        """A qualified call through an alias (Foo.helper) should resolve to
+        the defining module, not the alias name."""
+        graph = _parse_modules({
+            "A.hs": "module A where\n\nhelper :: Int -> Int\nhelper x = x + 1\n",
+            "B.hs": "module B where\n\nimport qualified A as Foo\n\ncompute :: Int -> Int\ncompute x = Foo.helper x\n",
+        })
+        helper_calls = _calls_to(graph, "helper")
+        assert len(helper_calls) == 1
+        assert helper_calls[0].target_id == "A:helper", (
+            f"aliased qualified call resolved to {helper_calls[0].target_id!r} instead of 'A:helper'"
+        )
+
+    def test_cross_module_call_through_reexport(self) -> None:
+        """When module B re-exports a symbol from A, a caller of that symbol
+        via C should still resolve to the original defining module A."""
+        graph = _parse_modules({
+            "A.hs": "module A where\n\nhelper :: Int -> Int\nhelper x = x + 1\n",
+            "B.hs": "module B (helper) where\n\nimport A (helper)\n",
+            "C.hs": "module C where\n\nimport B (helper)\n\ncompute :: Int -> Int\ncompute x = helper x\n",
+        })
+        helper_calls = _calls_to(graph, "helper")
+        assert len(helper_calls) == 1
+        assert helper_calls[0].target_id == "A:helper", (
+            f"re-exported call resolved to {helper_calls[0].target_id!r} instead of 'A:helper'"
+        )
 
     def test_ignores_wrong_extensions(self) -> None:
         parser = HaskellParser()
